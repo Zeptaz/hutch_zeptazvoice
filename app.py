@@ -25,6 +25,7 @@ from adapters.hutch.contracts import SessionRequest, VoiceEventRequest
 from adapters.hutch.security import body_digest, canonical_json, verify_signature
 from adapters.hutch.store import HutchVoiceStore
 from core.services.language_policy import choose_call_language
+from core.services.breaker import PROVIDER_BREAKER
 from core.services.usage import UsageMeter
 from core.system.log_redaction import install as install_log_redaction
 from core.system.voice_runtime_config import VoiceRuntimeConfig
@@ -1078,9 +1079,27 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
         live = fake_live_session(runtime_config.end_silence_ms)
     else:
         live = _live_session(client, model, config)
+    if not fake_backend and not PROVIDER_BREAKER.allow():
+        # Provider outage already detected: fail fast so a phone caller reaches a person at once.
+        logger.warning("Model provider circuit open; refusing call session=%s", session_id)
+        try:
+            await transport.send_json({"type": "error", "code": "voice_provider_unavailable",
+                                       "message": "Voice is temporarily unavailable. Continue by text."})
+            await transport.close(code=1011)
+            await lifecycle("error", {"error_type": "provider_circuit_open"})
+            await lifecycle("disconnected", {"ended_at": int(time.time())})
+        except Exception:
+            pass
+        if client is not None:
+            await client.aio.aclose()
+        return "provider_circuit_open"
+    connected = False
     try:
         max_session_seconds = _max_session_seconds()
         async with live as session:
+            connected = True
+            if not fake_backend:
+                PROVIDER_BREAKER.success()
             await transport.send_json({"type": "ready", "session_id": session_id, "max_session_seconds": max_session_seconds, "provider": "gemini_live", "model": model, "live_profile": runtime_config.profile, "features": {"full_duplex": client_vad and runtime_config.full_duplex, "context_compression": runtime_config.context_compression, "protocol_version": protocol_version, "channel": channel}, "input_format": {"encoding": "pcm_s16le", "sample_rate": input_rate}, "output_format": {"encoding": "pcm_s16le", "sample_rate": output_rate}})
             if greeting_text:
                 await transport.send_json({"type": "greeting", "text": greeting_text})
@@ -1098,13 +1117,26 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     except asyncio.TimeoutError:
-        try:
-            await transport.send_json({"type": "ended", "reason": "session_limit"})
-            await transport.close(code=1000)
-        except Exception:
-            pass
+        if not connected:
+            # The provider did not accept the session within its connect timeout.
+            runtime_error = "ProviderConnectTimeout"
+            if not fake_backend:
+                PROVIDER_BREAKER.failure()
+            try:
+                await transport.send_json({"type": "error", "code": "voice_provider_unavailable",
+                                           "message": "Voice is temporarily unavailable. Continue by text."})
+            except Exception:
+                pass
+        else:
+            try:
+                await transport.send_json({"type": "ended", "reason": "session_limit"})
+                await transport.close(code=1000)
+            except Exception:
+                pass
     except Exception as exc:
         runtime_error = type(exc).__name__
+        if not connected and not fake_backend:
+            PROVIDER_BREAKER.failure()
         logger.warning("Hutch Voice session failed id=%s type=%s", session_id, type(exc).__name__)
         try:
             await transport.send_json({"type": "error", "code": "voice_runtime_error", "message": "Voice disconnected. Continue by text."})
