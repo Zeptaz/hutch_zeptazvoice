@@ -23,7 +23,7 @@ from adapters.hutch.client import HutchResolveClient, ResolveClientError
 from adapters.hutch.contracts import SessionRequest, VoiceEventRequest
 from adapters.hutch.security import body_digest, canonical_json, verify_signature
 from adapters.hutch.store import HutchVoiceStore
-from core.services.language_policy import detect_language
+from core.services.language_policy import choose_call_language
 from core.system.voice_runtime_config import VoiceRuntimeConfig
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -768,8 +768,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                         original_turn_interrupted = False
                         revoke_reply(clear_presentation=False)
                         if latest_user_turn:
-                            decision = detect_language(latest_user_turn)
-                            language = decision.language or language
+                            language = choose_call_language(latest_user_turn, language)
                             await ws.send_json({"type": "transcript", "speaker": "user", "text": latest_user_turn, "final": True})
                             if final_without_flag:
                                 if forward_task is None:
