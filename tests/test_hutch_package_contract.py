@@ -173,3 +173,18 @@ def test_negative_ambiguous_and_stale_proposal_ack_are_forwarded_without_confirm
 
     import asyncio
     asyncio.run(run())
+
+
+def test_voice_proposal_action_types_match_resolve_registry_when_checked_out_side_by_side():
+    import re
+    import typing
+    from pathlib import Path
+
+    from adapters.hutch.contracts import Proposal
+
+    registry = Path(__file__).resolve().parents[2] / "hutch_resolve_latest_main" / "backend" / "resolve" / "actions.py"
+    if not registry.exists():
+        import pytest
+        pytest.skip("Resolve checkout not beside this repo")
+    resolve_types = set(re.findall(r'ActionSpec\("([A-Z_]+)"', registry.read_text(encoding="utf-8")))
+    assert set(typing.get_args(Proposal.model_fields["action_type"].annotation)) == resolve_types

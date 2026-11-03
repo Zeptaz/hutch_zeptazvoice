@@ -41,7 +41,9 @@ class PackageTerms(StrictModel):
 class Proposal(StrictModel):
     id: str
     proposal_hash: str
-    action_type: Literal["DEACTIVATE_VAS", "SEND_SETTINGS_INSTRUCTIONS", "CREATE_REVIEW_TICKET", "ACTIVATE_PACKAGE"]
+    # Must equal Resolve's backend/resolve/actions.py ACTION_TYPES.
+    action_type: Literal["DEACTIVATE_VAS", "SEND_SETTINGS_INSTRUCTIONS", "CREATE_REVIEW_TICKET", "ACTIVATE_PACKAGE",
+                         "RESET_RETAILER_PIN"]
     target_label: str
     consequences: str
     expires_at: str
