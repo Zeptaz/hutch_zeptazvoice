@@ -178,6 +178,20 @@ class _Reply:
     interrupted: bool = False
 
 
+def _resolve_result_message(response: dict, response_id: str, end_session: bool) -> dict:
+    """The ``resolve_result`` event for the transport; phone-only fields appear only when set."""
+    message = {
+        "type": "resolve_result", "response_id": response_id,
+        "case_id": response.get("case_id"), "reply_text": response.get("reply_text"),
+        "pending_question": response.get("pending_question"), "proposal": response.get("proposal"),
+        "operation_status": response.get("operation_status"), "end_session": end_session,
+    }
+    for key in ("keypad", "transfer_to"):
+        if response.get(key) is not None:
+            message[key] = response[key]
+    return message
+
+
 def _parse_browser_control(raw: str) -> dict | None:
     if len(raw.encode("utf-8")) > 4096:
         return None
@@ -216,11 +230,18 @@ def _input_transcription_config(language_codes) -> types.AudioTranscriptionConfi
     return types.AudioTranscriptionConfig(language_codes=list(language_codes), custom_vocabulary=INPUT_VOCABULARY)
 
 
-def _realtime_input_config(*, protocol_version: int, end_silence_ms: int, full_duplex: bool):
-    """V3 uses the browser's validated activity boundaries as the sole VAD."""
+def _realtime_input_config(*, protocol_version: int, end_silence_ms: int, full_duplex: bool,
+                           client_vad: bool | None = None):
+    """V3 browsers send validated activity boundaries and are the sole VAD.
+
+    Phone calls have no client VAD (``client_vad=False``): Gemini's automatic
+    activity detection finds the end of each caller turn instead.
+    """
+    if client_vad is None:
+        client_vad = protocol_version >= 3
     return types.RealtimeInputConfig(
         automatic_activity_detection=types.AutomaticActivityDetection(
-            disabled=True) if protocol_version >= 3 else types.AutomaticActivityDetection(
+            disabled=True) if client_vad else types.AutomaticActivityDetection(
                 disabled=False, silence_duration_ms=end_silence_ms),
         activity_handling=(types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
                            if full_duplex else types.ActivityHandling.NO_INTERRUPTION),
@@ -232,8 +253,20 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                                   max_session_seconds: int, end_session_timeout_seconds: float = 5.0,
                                   speech_timeout_seconds: float = 45.0,
                                   first_audio_timeout_seconds: float = 10.0,
-                                  protocol_version: int = 2):
-    """Supervise both sides of the live call until disconnect, failure, or Resolve end."""
+                                  protocol_version: int = 2,
+                                  client_vad: bool | None = None,
+                                  external_replies: asyncio.Queue | None = None):
+    """Supervise both sides of the live call until disconnect, failure, or Resolve end.
+
+    ``ws`` is any CallTransport (telephony/transport.py): the browser WebSocket
+    or the AudioSocket phone bridge. ``client_vad`` defaults to the protocol
+    (v3+ browsers detect speech); phone calls pass False and rely on Gemini.
+    """
+    if client_vad is None:
+        client_vad = protocol_version >= 3
+    # ``external_replies`` carries Resolve responses obtained outside a spoken
+    # turn: keypad input on a phone call (retailer ID, one-time code, press 1 to
+    # confirm) or the call's opening line. They are spoken like any Resolve reply.
     input_fragments: list[str] = []
     latest_user_turn = ""
     pending_tool_calls: list = []
@@ -288,7 +321,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                     await ws.send_json({"type": "error", "code": "invalid_browser_control"})
                     continue
                 if control["type"] in {"input_activity_start", "input_activity_end"}:
-                    if protocol_version < 3:
+                    if not client_vad:
                         await ws.send_json({"type": "error", "code": "invalid_browser_control"})
                     elif control["type"] == "input_activity_start":
                         if control["segment_id"] > current_segment:
@@ -319,7 +352,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                     preroll.clear()
                     if audio_since_end or active_segment is not None:
                         logger.info("Voice input segment ended session=%s bytes=%s", session_id, audio_bytes)
-                        if protocol_version >= 3:
+                        if client_vad:
                             if active_segment is not None:
                                 await session.send_realtime_input(activity_end=types.ActivityEnd())
                                 active_segment = None
@@ -355,7 +388,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                 except Exception:
                     pass
                 return "audio_limit"
-            if protocol_version >= 3 and active_segment is None:
+            if client_vad and active_segment is None:
                 preroll.extend(data)
                 if len(preroll) > preroll_bytes:
                     del preroll[:-preroll_bytes]
@@ -439,12 +472,8 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
             original_turn_interrupted = False
             original_turn_complete = False
             tool_response_sent = False
-            await ws.send_json({
-                "type": "resolve_result", "response_id": pending_spoken_reply.response_id,
-                "case_id": response.get("case_id"), "reply_text": response.get("reply_text"),
-                "pending_question": response.get("pending_question"), "proposal": response.get("proposal"),
-                "operation_status": response.get("operation_status"), "end_session": pending_spoken_reply.end_session,
-            })
+            await ws.send_json(_resolve_result_message(
+                response, pending_spoken_reply.response_id, pending_spoken_reply.end_session))
             # Give a blocking Gemini tool call a short chance to arrive. Sending
             # a second user turn while a tool call is pending can interrupt it.
             tool_grace_deadline = time.monotonic() + 0.3
@@ -500,12 +529,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                             resolve_result_at=time.monotonic(),
                         )
                         speech_deadline = time.monotonic() + speech_timeout_seconds
-                        await ws.send_json({
-                            "type": "resolve_result", "response_id": reply.response_id,
-                            "case_id": response.get("case_id"), "reply_text": response.get("reply_text"),
-                            "pending_question": response.get("pending_question"), "proposal": response.get("proposal"),
-                            "operation_status": response.get("operation_status"), "end_session": reply.end_session,
-                        })
+                        await ws.send_json(_resolve_result_message(response, reply.response_id, reply.end_session))
                     else:
                         # Do not ask the model to explain an error in its own words: that can
                         # turn a failed lookup/action into a fabricated outcome for the caller.
@@ -566,6 +590,33 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                     current.audio_bytes += len(frame)
                     await ws.send_bytes(frame)
 
+        # Survives provider-iterator restarts so a queued keypad reply is never lost.
+        external_task: asyncio.Task | None = None
+
+        async def speak_external(response: dict) -> None:
+            nonlocal reply, speech_deadline, pending_spoken_reply, forwarded_without_tool, tool_grace_deadline
+            revoke_reply(clear_presentation=False)
+            pending_spoken_reply = None
+            forwarded_without_tool = None
+            tool_grace_deadline = None
+            adapter.pending_proposal = response.get("proposal")
+            adapter.presented_proposal = None
+            adapter.latest_case_id = response.get("case_id") or adapter.latest_case_id
+            reply = _Reply(
+                response_id=str(response["response_id"]),
+                proposal=response.get("proposal"),
+                end_session=bool(response.get("end_session", False)),
+                memory_snapshot=session_memory_snapshot(response),
+                resolve_result_at=time.monotonic(),
+            )
+            speech_deadline = time.monotonic() + speech_timeout_seconds
+            await ws.send_json(_resolve_result_message(response, reply.response_id, reply.end_session))
+            try:
+                await request_snapshot_speech(reply)
+            except Exception as exc:
+                logger.warning("Voice external reply speech request failed (%s)", type(exc).__name__)
+                await finish_reply(reply)
+
         while True:
             saw_event = False
             iterator = aiter(session.receive())
@@ -585,11 +636,15 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                                  if value is not None]
                     if event_task is None:
                         event_task = own_task(iterator.__anext__())
-                    if protocol_version >= 3 and control_task is None:
+                    if client_vad and control_task is None:
                         control_task = own_task(caller_controls.get())
                     if protocol_version >= 4 and decision_task is None and decision_fetch is None:
                         decision_task = own_task(screen_decisions.get())
+                    if external_replies is not None and external_task is None:
+                        external_task = own_task(external_replies.get())
                     waiting = {event_task}
+                    if external_task is not None:
+                        waiting.add(external_task)
                     if control_task is not None:
                         waiting.add(control_task)
                     for task in (decision_task, decision_fetch):
@@ -617,6 +672,11 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                             await ws.send_json({"type": "interrupted", "response_id": current_id})
                             logger.info("Voice caller activity session=%s segment=%s", session_id, segment_id)
                         continue
+                    if external_task is not None and external_task in done:
+                        response = external_task.result()
+                        external_task = None
+                        await speak_external(response)
+                        continue
                     if decision_task is not None and decision_task in done:
                         proposal_id = decision_task.result()
                         decision_task = None
@@ -641,12 +701,7 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                             resolve_result_at=time.monotonic(),
                         )
                         speech_deadline = time.monotonic() + speech_timeout_seconds
-                        await ws.send_json({
-                            "type": "resolve_result", "response_id": reply.response_id,
-                            "case_id": response.get("case_id"), "reply_text": response.get("reply_text"),
-                            "pending_question": response.get("pending_question"), "proposal": response.get("proposal"),
-                            "operation_status": response.get("operation_status"), "end_session": False,
-                        })
+                        await ws.send_json(_resolve_result_message(response, reply.response_id, False))
                         try:
                             await request_snapshot_speech(reply)
                         except Exception as exc:
@@ -929,31 +984,15 @@ async def hutch_audio_socket(ws: WebSocket, session_id: str):
         await ws.close(code=1008, reason="grant_invalid_or_used")
         return
     await ws.accept(subprotocol=selected_protocol)
-    resolve = app.state.resolve
-    session_started = time.monotonic()
-    runtime_error: str | None = None
-    try:
-        await resolve.send_event(VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-            event_id=str(uuid4()), event_type="connected", details={"connected_at": int(time.time())}).model_dump())
-    except Exception:
-        logger.info("Could not deliver voice connected event session=%s", session_id)
-    adapter = HutchAdapter(resolve)
-    tools = HutchVoiceTools(adapter, binding["binding_id"], session_id)
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    if not api_key:
-        await ws.send_json({"type": "error", "code": "voice_provider_unavailable", "message": "Voice is temporarily unavailable. Continue by text."})
-        await ws.close(code=1011)
-        try:
-            await resolve.send_event(VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-                event_id=str(uuid4()), event_type="error", details={"error_type":"provider_unavailable"}).model_dump())
-            await resolve.send_event(VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-                event_id=str(uuid4()), event_type="disconnected", details={"ended_at":int(time.time())}).model_dump())
-        except Exception:
-            pass
-        return
-    client = genai.Client(api_key=api_key)
-    runtime_config = VoiceRuntimeConfig.from_environment()
-    model = runtime_config.model
+    await run_call(transport=ws, binding_id=binding["binding_id"], session_id=session_id,
+                   protocol_version=PROTOCOL_VERSIONS[selected_protocol])
+
+
+BROWSER_GREETING = "HUTCH Resolve demo. Tell me what you need help with."
+
+
+def _live_config(runtime_config: VoiceRuntimeConfig, *, protocol_version: int,
+                 client_vad: bool | None) -> types.LiveConnectConfig:
     tool_declarations = [types.Tool(function_declarations=[types.FunctionDeclaration(
         name=VOICE_TOOLS[0]["name"], description=VOICE_TOOLS[0]["description"],
         parameters_json_schema=VOICE_TOOLS[0]["parameters"]
@@ -965,57 +1004,99 @@ async def hutch_audio_socket(ws: WebSocket, session_id: str):
         # V3 already has browser VAD with noise filtering and numbered activity
         # boundaries. Disable Gemini's independent detector there so raw-mic echo
         # or noise rejected by the browser cannot independently interrupt speech.
-        # V2 keeps provider-managed detection for compatibility.
+        # V2 and phone calls keep provider-managed detection.
         realtime_input_config=_realtime_input_config(
-            protocol_version=PROTOCOL_VERSIONS[selected_protocol],
+            protocol_version=protocol_version,
             end_silence_ms=runtime_config.end_silence_ms,
-            full_duplex=runtime_config.full_duplex),
+            full_duplex=runtime_config.full_duplex,
+            client_vad=client_vad),
         speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=os.getenv("GEMINI_TTS_VOICE", "Kore")))),
     )
     if runtime_config.context_compression:
         config.context_window_compression = types.ContextWindowCompressionConfig(
             trigger_tokens=32768, sliding_window=types.SlidingWindow(target_tokens=16384)
         )
+    return config
+
+
+async def run_call(*, transport, binding_id: str, session_id: str, protocol_version: int,
+                   client_vad: bool | None = None, greeting_text: str | None = BROWSER_GREETING,
+                   input_rate: int = 16000, output_rate: int = 24000, channel: str = "browser",
+                   external_replies: asyncio.Queue | None = None,
+                   resolve: HutchResolveClient | None = None) -> str | None:
+    """Run one call over any CallTransport, from Resolve lifecycle events to cleanup.
+
+    Shared by the browser WebSocket and the AudioSocket phone bridge. Returns the
+    runtime error type name, or None when the call ended normally.
+    """
+    resolve = resolve or app.state.resolve
+    session_started = time.monotonic()
+    runtime_error: str | None = None
+
+    async def lifecycle(event_type: str, details: dict) -> None:
+        await resolve.send_event(VoiceEventRequest(binding_id=binding_id, voice_session_id=session_id,
+            event_id=str(uuid4()), event_type=event_type, details=details).model_dump())
+
+    try:
+        await lifecycle("connected", {"connected_at": int(time.time())})
+    except Exception:
+        logger.info("Could not deliver voice connected event session=%s", session_id)
+    adapter = HutchAdapter(resolve)
+    tools = HutchVoiceTools(adapter, binding_id, session_id)
+    api_key = os.getenv("GEMINI_API_KEY", "")
+    if not api_key:
+        await transport.send_json({"type": "error", "code": "voice_provider_unavailable", "message": "Voice is temporarily unavailable. Continue by text."})
+        await transport.close(code=1011)
+        try:
+            await lifecycle("error", {"error_type": "provider_unavailable"})
+            await lifecycle("disconnected", {"ended_at": int(time.time())})
+        except Exception:
+            pass
+        return "provider_unavailable"
+    client = genai.Client(api_key=api_key)
+    runtime_config = VoiceRuntimeConfig.from_environment()
+    model = runtime_config.model
+    if client_vad is None:
+        client_vad = protocol_version >= 3
+    config = _live_config(runtime_config, protocol_version=protocol_version, client_vad=client_vad)
     try:
         max_session_seconds = _max_session_seconds()
         async with _live_session(client, model, config) as session:
-            await ws.send_json({"type": "ready", "session_id": session_id, "max_session_seconds": max_session_seconds, "provider": "gemini_live", "model": model, "live_profile": runtime_config.profile, "features": {"full_duplex":PROTOCOL_VERSIONS[selected_protocol] >= 3 and runtime_config.full_duplex,"context_compression":runtime_config.context_compression,"protocol_version":PROTOCOL_VERSIONS[selected_protocol]}, "input_format": {"encoding": "pcm_s16le", "sample_rate": 16000}, "output_format": {"encoding": "pcm_s16le", "sample_rate": 24000}})
-            await ws.send_json({"type": "greeting", "text": "HUTCH Resolve demo. Tell me what you need help with."})
+            await transport.send_json({"type": "ready", "session_id": session_id, "max_session_seconds": max_session_seconds, "provider": "gemini_live", "model": model, "live_profile": runtime_config.profile, "features": {"full_duplex": client_vad and runtime_config.full_duplex, "context_compression": runtime_config.context_compression, "protocol_version": protocol_version, "channel": channel}, "input_format": {"encoding": "pcm_s16le", "sample_rate": input_rate}, "output_format": {"encoding": "pcm_s16le", "sample_rate": output_rate}})
+            if greeting_text:
+                await transport.send_json({"type": "greeting", "text": greeting_text})
             await _run_hutch_live_session(
-                ws=ws, session=session, tools=tools, adapter=adapter,
-                binding_id=binding["binding_id"], session_id=session_id,
+                ws=transport, session=session, tools=tools, adapter=adapter,
+                binding_id=binding_id, session_id=session_id,
                 max_audio_bytes=_max_audio_bytes(max_session_seconds),
                 max_session_seconds=max_session_seconds,
                 end_session_timeout_seconds=float(os.getenv("HUTCH_VOICE_END_SESSION_TIMEOUT_SECONDS", "5")),
-                protocol_version=PROTOCOL_VERSIONS[selected_protocol],
+                protocol_version=protocol_version,
+                client_vad=client_vad,
+                external_replies=external_replies,
             )
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     except asyncio.TimeoutError:
         try:
-            await ws.send_json({"type": "ended", "reason": "session_limit"})
-            await ws.close(code=1000)
+            await transport.send_json({"type": "ended", "reason": "session_limit"})
+            await transport.close(code=1000)
         except Exception:
             pass
     except Exception as exc:
         runtime_error = type(exc).__name__
         logger.warning("Hutch Voice session failed id=%s type=%s", session_id, type(exc).__name__)
         try:
-            await ws.send_json({"type": "error", "code": "voice_runtime_error", "message": "Voice disconnected. Continue by text."})
+            await transport.send_json({"type": "error", "code": "voice_runtime_error", "message": "Voice disconnected. Continue by text."})
         except Exception:
             pass
     finally:
         try:
             if runtime_error:
-                error_event = VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-                                                event_id=str(uuid4()), event_type="error", details={"error_type": runtime_error})
-                await resolve.send_event(error_event.model_dump())
-            usage_event = VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-                                           event_id=str(uuid4()), event_type="usage", details={"duration_seconds": int(time.monotonic() - session_started)})
-            await resolve.send_event(usage_event.model_dump())
-            event = VoiceEventRequest(binding_id=binding["binding_id"], voice_session_id=session_id,
-                                      event_id=str(uuid4()), event_type="disconnected", details={"ended_at": int(time.time())})
-            await resolve.send_event(event.model_dump())
+                await lifecycle("error", {"error_type": runtime_error})
+            await lifecycle("usage", {"duration_seconds": int(time.monotonic() - session_started)})
+            await lifecycle("disconnected", {"ended_at": int(time.time())})
         except Exception:
             logger.info("Could not deliver voice disconnect event session=%s", session_id)
         await client.aio.aclose()
+    return runtime_error

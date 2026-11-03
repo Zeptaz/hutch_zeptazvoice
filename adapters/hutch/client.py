@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import httpx
 
-from .contracts import VoiceDecisionReplyRequest, VoiceTurnRequest, VoiceTurnResponse
+from .contracts import (KeypadInputRequest, TelephonySessionRequest, TelephonySessionResponse,
+                        VoiceDecisionReplyRequest, VoiceTurnRequest, VoiceTurnResponse)
 from .security import canonical_json, signed_headers
 
 
@@ -96,6 +97,35 @@ class HutchResolveClient:
             raise ResolveClientError("resolve_auth_failed")
         if response.status_code >= 400:
             raise ResolveClientError("resolve_rejected", retryable=response.status_code >= 500)
+        try:
+            return VoiceTurnResponse.model_validate(response.json())
+        except (ValueError, TypeError) as exc:
+            raise ResolveClientError("resolve_invalid_response") from exc
+
+    async def _signed_post(self, path: str, request) -> httpx.Response:
+        body = canonical_json(request.model_dump())
+        headers = signed_headers(self.secret, request.event_id, body)
+        try:
+            response = await self._client.post(f"{self.base_url}{path}", content=body, headers=headers)
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise ResolveClientError("resolve_unavailable", retryable=True) from exc
+        if response.status_code in (401, 403):
+            raise ResolveClientError("resolve_auth_failed")
+        if response.status_code >= 400:
+            raise ResolveClientError("resolve_rejected", retryable=response.status_code >= 500)
+        return response
+
+    async def open_telephony_session(self, request: TelephonySessionRequest) -> TelephonySessionResponse:
+        """Open a Resolve conversation for an inbound call; identity starts unverified."""
+        response = await self._signed_post("/integrations/telephony/sessions", request)
+        try:
+            return TelephonySessionResponse.model_validate(response.json())
+        except (ValueError, TypeError) as exc:
+            raise ResolveClientError("resolve_invalid_response") from exc
+
+    async def send_keypad(self, request: KeypadInputRequest) -> VoiceTurnResponse:
+        """Deliver typed digits to Resolve. One try: a keypad entry is never replayed silently."""
+        response = await self._signed_post("/integrations/telephony/keypad", request)
         try:
             return VoiceTurnResponse.model_validate(response.json())
         except (ValueError, TypeError) as exc:
