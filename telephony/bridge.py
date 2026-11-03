@@ -42,6 +42,9 @@ DRAIN_TIMEOUT_SECONDS = 15.0
 # Playout jitter buffer: hold the first 60 ms of each reply before sending, so bursty
 # model audio does not leave 20 ms holes (audible clicks) at the start of speech.
 PREBUFFER_FRAMES = 3
+# Caller audio is sent to the model in 60 ms chunks (3 telephone frames): a third of
+# the messages of 20 ms chunks, still inside Gemini Live's recommended 20-100 ms range.
+UPLINK_FRAMES = 3
 
 
 @dataclass
@@ -70,7 +73,7 @@ class CallOutcome:
 class PhoneCallBridge:
     def __init__(self, *, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                  resolve: HutchResolveClient, binding_id: str, voice_session_id: str,
-                 call_id: str, clock=time.monotonic) -> None:
+                 call_id: str, clock=time.monotonic, on_close=None) -> None:
         self._reader, self._writer = reader, writer
         self._resolve = resolve
         self.binding_id, self.voice_session_id, self.call_id = binding_id, voice_session_id, call_id
@@ -92,6 +95,8 @@ class PhoneCallBridge:
         self.underruns = 0
         self.frames_sent = 0
         self.silence_filled = 0
+        self._on_close = on_close  # records the disposition before the PBX can ask for it
+        self._uplink = bytearray()
         self._prebuffering = False
         self._last_inbound = clock()
 
@@ -154,6 +159,8 @@ class PhoneCallBridge:
         while self._out and self._clock() < deadline and not self._reader.at_eof():
             await asyncio.sleep(FRAME_MS / 1000)
         self._closed.set()
+        if self._on_close is not None:
+            self._on_close(self.outcome)
         try:
             self._writer.write(audiosocket.encode(Kind.HANGUP))
             await self._writer.drain()
@@ -185,8 +192,10 @@ class PhoneCallBridge:
                     pcm16k = self._up.process(frame.payload)
                     if self._capture is not None:
                         pcm16k = bytes(len(pcm16k))  # keypad entry: the model hears silence
-                    if pcm16k:
-                        await self._push({"bytes": pcm16k})
+                    self._uplink.extend(pcm16k)
+                    if len(self._uplink) >= UPLINK_FRAMES * GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000:
+                        chunk, self._uplink = bytes(self._uplink), bytearray()
+                        await self._push({"bytes": chunk})
                 elif frame.kind is Kind.DTMF:
                     await self._on_digit(frame.digit)
                 elif frame.kind in (Kind.HANGUP, Kind.ERROR):
@@ -234,7 +243,10 @@ class PhoneCallBridge:
             if self._clock() - self._last_inbound > 3 * interval:
                 # No caller audio for 60 ms: keep the model's input stream continuous.
                 self.silence_filled += 1
-                await self._push({"bytes": bytes(GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000)})
+                self._uplink.extend(bytes(GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000))
+                if len(self._uplink) >= UPLINK_FRAMES * GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000:
+                    chunk, self._uplink = bytes(self._uplink), bytearray()
+                    await self._push({"bytes": chunk})
             delay = next_tick - self._clock()
             if delay > 0:
                 await asyncio.sleep(delay)

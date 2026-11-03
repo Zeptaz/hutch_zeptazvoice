@@ -98,9 +98,13 @@ class TelephonyWorker:
             writer.close()
             return
         record.binding_id = session.binding_id
+        def record_outcome(outcome: CallOutcome) -> None:
+            if record.disposition == "pending":
+                record.disposition, record.reason = outcome.disposition, outcome.reason
+
         bridge = PhoneCallBridge(reader=reader, writer=writer, resolve=self.resolve,
                                  binding_id=session.binding_id, voice_session_id=session.voice_session_id,
-                                 call_id=call_id)
+                                 call_id=call_id, on_close=record_outcome)
         self.bridges[call_id] = bridge
         bridge.start()
         # Resolve's opening line (with any keypad request) is spoken as the first reply.
@@ -122,7 +126,8 @@ class TelephonyWorker:
             await bridge.close()
             await bridge.stop()
             self.bridges.pop(call_id, None)
-            record.disposition, record.reason = outcome.disposition, outcome.reason
+            if record.disposition == "pending" or (outcome.disposition == "fallback" and record.disposition == "hangup"):
+                record.disposition, record.reason = outcome.disposition, outcome.reason
             record.ended_at = time.monotonic()
             logger.info("Phone call ended call=%s disposition=%s underruns=%s frames=%s",
                         call_id, outcome.disposition, bridge.underruns, bridge.frames_sent)
@@ -198,6 +203,10 @@ async def call_disposition(call_id: str, request: Request):
     """Plain text for Asterisk's CURL(): ``hangup``, ``fallback`` or ``transfer:<queue>``."""
     _require_pbx(request)
     record = request.app.state.worker.registry.get(call_id)
+    # The PBX asks the moment the audio leg ends; give a finishing call up to 2 s.
+    deadline = time.monotonic() + 2.0
+    while record is not None and record.disposition == "pending" and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
     if record is None or record.disposition == "pending":
         return "fallback"
     return record.disposition

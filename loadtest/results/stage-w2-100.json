@@ -1,0 +1,33 @@
+{
+  "workers": 2,
+  "generator_procs": 4,
+  "concurrent_calls": 100,
+  "summary": {
+    "calls": 100,
+    "ok": 99,
+    "errors": [
+      "disposition=hangup"
+    ],
+    "latency_p50_s": 1.859,
+    "latency_p95_s": 2.531,
+    "latency_p99_s": 2.735,
+    "max_frame_gap_ms": 1016.0
+  },
+  "resources": {
+    "--port 8091": {
+      "cpu_percent_mean": 59.6,
+      "cpu_percent_p95": 93.8,
+      "rss_mb_max": 129.0
+    },
+    "--port 8093": {
+      "cpu_percent_mean": 60.6,
+      "cpu_percent_p95": 92.3,
+      "rss_mb_max": 128.1
+    },
+    "backend.resolve.app.main:app": {
+      "cpu_percent_mean": 7.6,
+      "cpu_percent_p95": 31.2,
+      "rss_mb_max": 108.8
+    }
+  }
+}

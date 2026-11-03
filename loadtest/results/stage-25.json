@@ -1,0 +1,30 @@
+{
+  "workers": 1,
+  "concurrent_calls": 25,
+  "elapsed_s": 72.5,
+  "summary": {
+    "calls": 25,
+    "ok": 25,
+    "errors": [],
+    "latency_p50_s": 1.75,
+    "latency_p95_s": 1.969,
+    "max_frame_gap_ms": 687.0,
+    "late_frames": 988,
+    "frames_in": 48035,
+    "mean_call_s": 58.4
+  },
+  "resources": {
+    "--port 8091": {
+      "cpu_percent_mean": 47.2,
+      "cpu_percent_p95": 68.8,
+      "rss_mb_max": 81.5
+    },
+    "backend.resolve.app.main:app": {
+      "cpu_percent_mean": 3.1,
+      "cpu_percent_p95": 9.2,
+      "rss_mb_max": 24.6
+    }
+  },
+  "cpu_count": 16,
+  "backend": "fake"
+}

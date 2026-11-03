@@ -329,7 +329,7 @@ async def test_silent_pbx_gaps_are_filled_so_the_model_sees_a_continuous_stream(
     received = 0
     for _ in range(10):
         message = await asyncio.wait_for(bridge.receive(), 1)
-        assert set(message["bytes"]) == {0} and len(message["bytes"]) == 640
+        assert set(message["bytes"]) == {0} and len(message["bytes"]) == 1920  # 60 ms uplink chunks
         received += 1
-    assert received == 10 and bridge.silence_filled >= 10
+    assert received == 10 and bridge.silence_filled >= 30
     await bridge.stop()
