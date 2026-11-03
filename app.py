@@ -18,12 +18,14 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 from google import genai
 from google.genai import types
 
-from adapters.hutch.adapter import HutchAdapter, HutchVoiceTools, SYSTEM_INSTRUCTION, VOICE_TOOLS, session_memory_snapshot
+from adapters.hutch.adapter import (HutchAdapter, HutchVoiceTools, PHONE_SYSTEM_INSTRUCTION, SYSTEM_INSTRUCTION,
+                                    VOICE_TOOLS, session_memory_snapshot)
 from adapters.hutch.client import HutchResolveClient, ResolveClientError
 from adapters.hutch.contracts import SessionRequest, VoiceEventRequest
 from adapters.hutch.security import body_digest, canonical_json, verify_signature
 from adapters.hutch.store import HutchVoiceStore
 from core.services.language_policy import choose_call_language
+from core.services.usage import UsageMeter
 from core.system.voice_runtime_config import VoiceRuntimeConfig
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -224,10 +226,13 @@ def _parse_browser_control(raw: str) -> dict | None:
 # Telecom terms callers say in English inside Sinhala/Tamil speech; biases recognition toward them.
 INPUT_VOCABULARY = ["HUTCH", "VAS", "VAS charges", "value added service", "reload", "recharge", "balance",
                     "data package", "package", "SIM", "top up"]
+# Retail hotline terms.
+PHONE_VOCABULARY = INPUT_VOCABULARY + ["PIN", "wallet", "wallet balance", "retailer", "transactions", "agent"]
 
 
-def _input_transcription_config(language_codes) -> types.AudioTranscriptionConfig:
-    return types.AudioTranscriptionConfig(language_codes=list(language_codes), custom_vocabulary=INPUT_VOCABULARY)
+def _input_transcription_config(language_codes, vocabulary=None) -> types.AudioTranscriptionConfig:
+    return types.AudioTranscriptionConfig(language_codes=list(language_codes),
+                                          custom_vocabulary=vocabulary or INPUT_VOCABULARY)
 
 
 def _realtime_input_config(*, protocol_version: int, end_silence_ms: int, full_duplex: bool,
@@ -255,7 +260,8 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                                   first_audio_timeout_seconds: float = 10.0,
                                   protocol_version: int = 2,
                                   client_vad: bool | None = None,
-                                  external_replies: asyncio.Queue | None = None):
+                                  external_replies: asyncio.Queue | None = None,
+                                  usage_meter: UsageMeter | None = None):
     """Supervise both sides of the live call until disconnect, failure, or Resolve end.
 
     ``ws`` is any CallTransport (telephony/transport.py): the browser WebSocket
@@ -783,6 +789,8 @@ async def _run_hutch_live_session(*, ws, session, tools, adapter, binding_id: st
                         return await end_call()
                     continue
                 saw_event = True
+                if usage_meter is not None:
+                    usage_meter.observe(event)
                 content = getattr(event, "server_content", None)
                 if content and getattr(content, "turn_complete", False):
                     logger.info("Voice model turn complete session=%s", session_id)
@@ -992,15 +1000,17 @@ BROWSER_GREETING = "HUTCH Resolve demo. Tell me what you need help with."
 
 
 def _live_config(runtime_config: VoiceRuntimeConfig, *, protocol_version: int,
-                 client_vad: bool | None) -> types.LiveConnectConfig:
+                 client_vad: bool | None, channel: str = "browser") -> types.LiveConnectConfig:
     tool_declarations = [types.Tool(function_declarations=[types.FunctionDeclaration(
         name=VOICE_TOOLS[0]["name"], description=VOICE_TOOLS[0]["description"],
         parameters_json_schema=VOICE_TOOLS[0]["parameters"]
     )])]
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"], temperature=0.2,
-        system_instruction=SYSTEM_INSTRUCTION, tools=tool_declarations,
-        input_audio_transcription=_input_transcription_config(runtime_config.input_language_codes),
+        system_instruction=PHONE_SYSTEM_INSTRUCTION if channel == "phone" else SYSTEM_INSTRUCTION,
+        tools=tool_declarations,
+        input_audio_transcription=_input_transcription_config(
+            runtime_config.input_language_codes, PHONE_VOCABULARY if channel == "phone" else None),
         # V3 already has browser VAD with noise filtering and numbered activity
         # boundaries. Disable Gemini's independent detector there so raw-mic echo
         # or noise rejected by the browser cannot independently interrupt speech.
@@ -1043,8 +1053,10 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
         logger.info("Could not deliver voice connected event session=%s", session_id)
     adapter = HutchAdapter(resolve)
     tools = HutchVoiceTools(adapter, binding_id, session_id)
+    meter = UsageMeter()
+    fake_backend = os.getenv("VOICE_LIVE_BACKEND", "gemini").strip().lower() == "fake"
     api_key = os.getenv("GEMINI_API_KEY", "")
-    if not api_key:
+    if not api_key and not fake_backend:
         await transport.send_json({"type": "error", "code": "voice_provider_unavailable", "message": "Voice is temporarily unavailable. Continue by text."})
         await transport.close(code=1011)
         try:
@@ -1053,15 +1065,20 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
         except Exception:
             pass
         return "provider_unavailable"
-    client = genai.Client(api_key=api_key)
+    client = None if fake_backend else genai.Client(api_key=api_key)
     runtime_config = VoiceRuntimeConfig.from_environment()
-    model = runtime_config.model
+    model = "fake-live" if fake_backend else runtime_config.model
     if client_vad is None:
         client_vad = protocol_version >= 3
-    config = _live_config(runtime_config, protocol_version=protocol_version, client_vad=client_vad)
+    config = _live_config(runtime_config, protocol_version=protocol_version, client_vad=client_vad, channel=channel)
+    if fake_backend:
+        from core.services.fake_live import fake_live_session
+        live = fake_live_session(runtime_config.end_silence_ms)
+    else:
+        live = _live_session(client, model, config)
     try:
         max_session_seconds = _max_session_seconds()
-        async with _live_session(client, model, config) as session:
+        async with live as session:
             await transport.send_json({"type": "ready", "session_id": session_id, "max_session_seconds": max_session_seconds, "provider": "gemini_live", "model": model, "live_profile": runtime_config.profile, "features": {"full_duplex": client_vad and runtime_config.full_duplex, "context_compression": runtime_config.context_compression, "protocol_version": protocol_version, "channel": channel}, "input_format": {"encoding": "pcm_s16le", "sample_rate": input_rate}, "output_format": {"encoding": "pcm_s16le", "sample_rate": output_rate}})
             if greeting_text:
                 await transport.send_json({"type": "greeting", "text": greeting_text})
@@ -1074,6 +1091,7 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
                 protocol_version=protocol_version,
                 client_vad=client_vad,
                 external_replies=external_replies,
+                usage_meter=meter,
             )
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
@@ -1094,9 +1112,11 @@ async def run_call(*, transport, binding_id: str, session_id: str, protocol_vers
         try:
             if runtime_error:
                 await lifecycle("error", {"error_type": runtime_error})
-            await lifecycle("usage", {"duration_seconds": int(time.monotonic() - session_started)})
+            await lifecycle("usage", {"duration_seconds": int(time.monotonic() - session_started),
+                                      "usage": {**meter.as_dict(), "model": model, "channel": channel}})
             await lifecycle("disconnected", {"ended_at": int(time.time())})
         except Exception:
             logger.info("Could not deliver voice disconnect event session=%s", session_id)
-        await client.aio.aclose()
+        if client is not None:
+            await client.aio.aclose()
     return runtime_error
