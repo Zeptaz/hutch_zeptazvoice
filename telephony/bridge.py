@@ -30,7 +30,7 @@ from adapters.hutch.client import HutchResolveClient, ResolveClientError
 from adapters.hutch.contracts import KeypadInputRequest
 from core.audio.resample import StreamResampler
 
-from . import audiosocket
+from . import audiosocket, metrics
 from .audiosocket import FRAME_BYTES, FRAME_MS, Kind
 
 logger = logging.getLogger("zeptaz.telephony")
@@ -95,6 +95,7 @@ class PhoneCallBridge:
         self.underruns = 0
         self.frames_sent = 0
         self.silence_filled = 0
+        self._reply_mark: float | None = None
         self._on_close = on_close  # records the disposition before the PBX can ask for it
         self._uplink = bytearray()
         self._prebuffering = False
@@ -133,6 +134,9 @@ class PhoneCallBridge:
         if kind == "audio_start":
             self._playing, self._ending = data.get("response_id"), None
             self._prebuffering = True
+            if self._reply_mark is not None:
+                metrics.REPLY_LATENCY.observe(self._clock() - self._reply_mark)
+                self._reply_mark = None
         elif kind == "audio_end":
             tail = self._down.flush()
             self._down.reset()
@@ -142,6 +146,8 @@ class PhoneCallBridge:
         elif kind == "interrupted":
             await self._flush_output()
         elif kind == "resolve_result":
+            if self._reply_mark is None:
+                self._reply_mark = self._clock()
             self._on_resolve_result(data)
         elif kind == "ended":
             self._hangup_after_playback = True
@@ -232,6 +238,7 @@ class PhoneCallBridge:
                     self._out.clear()
                 elif self._playing and not self._ending:
                     self.underruns += 1
+                    metrics.UNDERRUNS.inc()
             if frame:
                 try:
                     self._writer.write(audiosocket.encode_audio(frame))
@@ -243,6 +250,7 @@ class PhoneCallBridge:
             if self._clock() - self._last_inbound > 3 * interval:
                 # No caller audio for 60 ms: keep the model's input stream continuous.
                 self.silence_filled += 1
+                metrics.SILENCE_FILLED.inc()
                 self._uplink.extend(bytes(GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000))
                 if len(self._uplink) >= UPLINK_FRAMES * GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000:
                     chunk, self._uplink = bytes(self._uplink), bytearray()
@@ -319,16 +327,19 @@ class PhoneCallBridge:
             purpose=capture.purpose, digits=digits,
             proposal_id=capture.proposal_id, proposal_hash=capture.proposal_hash)
         capture.digits.clear()
+        self._reply_mark = self._clock()
         self._keypad_task = asyncio.create_task(self._deliver_keypad(request))
 
     async def _deliver_keypad(self, request: KeypadInputRequest) -> None:
         try:
             response = await self._resolve.send_keypad(request)
         except ResolveClientError as exc:
+            metrics.KEYPAD.labels(request.purpose, "failed").inc()
             logger.warning("Keypad delivery failed call=%s code=%s", self.call_id, exc.code)
             self.outcome = CallOutcome("transfer:retail_agents", "keypad_delivery_failed")
             await self.close()
             return
         finally:
             self._keypad_task = None
+        metrics.KEYPAD.labels(request.purpose, "timeout" if not request.digits else "delivered").inc()
         await self.replies.put(response.model_dump())

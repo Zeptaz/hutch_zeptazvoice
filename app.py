@@ -26,6 +26,7 @@ from adapters.hutch.security import body_digest, canonical_json, verify_signatur
 from adapters.hutch.store import HutchVoiceStore
 from core.services.language_policy import choose_call_language
 from core.services.usage import UsageMeter
+from core.system.log_redaction import install as install_log_redaction
 from core.system.voice_runtime_config import VoiceRuntimeConfig
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -59,6 +60,7 @@ async def _live_session(client, model: str, config):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    install_log_redaction()
     if os.getenv("ENVIRONMENT", "development").strip().lower() == "production":
         base = os.getenv("HUTCH_RESOLVE_BASE_URL", "")
         public_base = os.getenv("ZEPTAZ_PUBLIC_BASE_URL", "")

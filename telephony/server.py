@@ -23,13 +23,16 @@ from contextlib import asynccontextmanager
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from core.system.log_redaction import install as install_log_redaction
 from pydantic import BaseModel, Field
 
 from adapters.hutch.client import HutchResolveClient, ResolveClientError
 from adapters.hutch.contracts import TelephonySessionRequest
 
-from . import audiosocket
+from . import audiosocket, metrics
 from .audiosocket import Kind
 from .bridge import CallOutcome, PhoneCallBridge
 from .registry import CallRegistry
@@ -82,6 +85,7 @@ class TelephonyWorker:
         record = await self._wait_for_registration(call_id)
         if record is None:
             # An unregistered audio stream is refused; the dialplan's fallback routes the caller.
+            metrics.SETUP_FAILURES.labels("unregistered").inc()
             logger.warning("AudioSocket call was not registered call=%s", call_id)
             writer.write(audiosocket.encode(Kind.HANGUP))
             writer.close()
@@ -92,6 +96,7 @@ class TelephonyWorker:
                 event_id=str(uuid.uuid4()), call_id=call_id,
                 caller_number=record.caller_number, dialed_number=record.dialed_number))
         except ResolveClientError as exc:
+            metrics.SETUP_FAILURES.labels("resolve_refused").inc()
             logger.warning("Resolve refused phone session call=%s code=%s", call_id, exc.code)
             record.disposition, record.reason, record.ended_at = "fallback", exc.code, time.monotonic()
             writer.write(audiosocket.encode(Kind.HANGUP))
@@ -106,6 +111,7 @@ class TelephonyWorker:
                                  binding_id=session.binding_id, voice_session_id=session.voice_session_id,
                                  call_id=call_id, on_close=record_outcome)
         self.bridges[call_id] = bridge
+        metrics.ACTIVE_CALLS.inc()
         bridge.start()
         # Resolve's opening line (with any keypad request) is spoken as the first reply.
         await bridge.replies.put(session.opening.model_dump())
@@ -129,12 +135,16 @@ class TelephonyWorker:
             if record.disposition == "pending" or (outcome.disposition == "fallback" and record.disposition == "hangup"):
                 record.disposition, record.reason = outcome.disposition, outcome.reason
             record.ended_at = time.monotonic()
+            metrics.ACTIVE_CALLS.dec()
+            metrics.CALLS.labels(record.disposition.split(":")[0]).inc()
+            metrics.CALL_SECONDS.observe(record.ended_at - (record.started_at or record.ended_at))
             logger.info("Phone call ended call=%s disposition=%s underruns=%s frames=%s",
                         call_id, outcome.disposition, bridge.underruns, bridge.frames_sent)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    install_log_redaction()
     worker = TelephonyWorker(HutchResolveClient())
     host = os.getenv("TELEPHONY_AUDIOSOCKET_HOST", "0.0.0.0")
     port = int(os.getenv("TELEPHONY_AUDIOSOCKET_PORT", "9092"))
@@ -160,6 +170,12 @@ def _require_pbx(request: Request) -> None:
         raise HTTPException(status_code=403, detail="control API is restricted to the PBX") from None
     if not any(client in network for network in request.app.state.allowed):
         raise HTTPException(status_code=403, detail="control API is restricted to the PBX")
+
+
+@app.get("/metrics")
+async def prometheus_metrics(request: Request):
+    _require_pbx(request)  # same private allowlist as the PBX control API (add the Prometheus host)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/healthz")
