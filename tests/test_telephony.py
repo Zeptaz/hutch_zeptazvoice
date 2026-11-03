@@ -158,6 +158,7 @@ async def test_keypad_entry_is_silenced_for_the_model_and_sent_to_resolve():
     reader.feed_data(audiosocket.encode_audio(tone(300, 8000, 0.02).tobytes()))
     message = await asyncio.wait_for(bridge.receive(), 1)
     assert set(message["bytes"]) == {0}  # caller audio replaced by silence during entry
+    reader.feed_data(audiosocket.encode_audio(tone(300, 8000, 0.02).tobytes()))
     for digit in "482913":
         reader.feed_data(audiosocket.encode_dtmf(digit))
     reply = await asyncio.wait_for(bridge.replies.get(), 1)
@@ -206,7 +207,10 @@ async def test_model_speech_is_paced_in_20ms_telephone_frames_then_acknowledged(
     await bridge.send_json({"type": "audio_start", "response_id": "r1"})
     await bridge.send_bytes(tone(500, 24000, 0.2).tobytes())  # 200 ms
     await bridge.send_json({"type": "audio_end", "response_id": "r1"})
-    ack = json.loads((await asyncio.wait_for(bridge.receive(), 2))["text"])
+    message = await asyncio.wait_for(bridge.receive(), 2)
+    while "text" not in message:  # silence keeps the model's input continuous meanwhile
+        message = await asyncio.wait_for(bridge.receive(), 2)
+    ack = json.loads(message["text"])
     assert ack == {"type": "playback_complete", "response_id": "r1"}
     audio = [f for f in writer.frames() if f.kind is Kind.AUDIO]
     assert all(len(f.payload) == FRAME_BYTES for f in audio)
@@ -291,3 +295,41 @@ async def test_worker_refuses_unregistered_audio_streams(monkeypatch):
     writer = FakeWriter()
     await worker.handle_connection(feed(audiosocket.encode_uuid(str(uuid.uuid4()))), writer)
     assert writer.closed and writer.frames()[-1].kind is Kind.HANGUP
+
+
+def test_control_api_issues_call_ids_for_the_pbx_and_refuses_others(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import telephony.server as server
+
+    class StubClient:
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(server, "HutchResolveClient", lambda: StubClient())
+    monkeypatch.setenv("TELEPHONY_AUDIOSOCKET_PORT", "0")
+    monkeypatch.setenv("TELEPHONY_CONTROL_ALLOWED_IPS", "10.0.0.0/8")
+    with TestClient(server.app, client=("10.1.2.3", 40000)) as client:
+        call_id = client.post("/calls", content="caller_number=%2B94785550013&dialed_number=1717",
+                              headers={"Content-Type": "application/x-www-form-urlencoded"}).text
+        assert str(uuid.UUID(call_id)) == call_id
+        assert client.get(f"/calls/{call_id}/disposition").text == "fallback"  # registered, not yet run
+        withheld = client.post("/calls", content="caller_number=anonymous&dialed_number=1717",
+                               headers={"Content-Type": "application/x-www-form-urlencoded"})
+        assert withheld.text == ""
+    monkeypatch.setenv("TELEPHONY_CONTROL_ALLOWED_IPS", "10.9.9.9/32")
+    with TestClient(server.app, client=("10.1.2.3", 40000)) as client:
+        assert client.post("/calls", content="caller_number=0771234567&dialed_number=1717").status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_silent_pbx_gaps_are_filled_so_the_model_sees_a_continuous_stream():
+    bridge = make_bridge(asyncio.StreamReader(), FakeWriter())  # PBX sends no audio at all
+    bridge.start()
+    received = 0
+    for _ in range(10):
+        message = await asyncio.wait_for(bridge.receive(), 1)
+        assert set(message["bytes"]) == {0} and len(message["bytes"]) == 640
+        received += 1
+    assert received == 10 and bridge.silence_filled >= 10
+    await bridge.stop()

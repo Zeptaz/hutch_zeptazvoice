@@ -1,0 +1,16 @@
+# Development PBX: Asterisk in Docker, Voice telephony worker on the host.
+#   docker compose -f deploy/asterisk/compose.dev.yaml up --build
+# Softphone: register 6001 (or 6002) to <this machine>:5060 and dial 1717.
+services:
+  asterisk:
+    build: .
+    environment:
+      SIP_6001_PASSWORD: ${SIP_6001_PASSWORD:-dev-6001-change-me}
+      SIP_6002_PASSWORD: ${SIP_6002_PASSWORD:-dev-6002-change-me}
+      VOICE_WORKERS: ${VOICE_WORKERS:-host.docker.internal}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "5060:5060/udp"
+      - "10000-10099:10000-10099/udp"
+    restart: unless-stopped

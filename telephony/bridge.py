@@ -6,6 +6,10 @@ caller who reads a code aloud never sends it to the cloud. Keypad digits go
 straight to Resolve over the signed channel; Resolve's reply is queued for the
 loop to speak.
 
+Gaps: a PBX sends nothing while the caller is silent (Local channels, silence
+suppression, comfort noise on trunks). The model's end-of-turn detection needs a
+continuous stream, so the bridge fills inbound gaps with paced 20 ms silence.
+
 Outbound: 24 kHz model speech is resampled to 8 kHz and paced into Asterisk in
 20 ms frames on a monotonic clock. Barge-in flushes queued speech. When a reply
 has been fully played the bridge reports ``playback_complete`` to the loop, the
@@ -35,6 +39,9 @@ GEMINI_INPUT_RATE = 16000
 GEMINI_OUTPUT_RATE = 24000
 MAX_BUFFERED_SECONDS = 60
 DRAIN_TIMEOUT_SECONDS = 15.0
+# Playout jitter buffer: hold the first 60 ms of each reply before sending, so bursty
+# model audio does not leave 20 ms holes (audible clicks) at the start of speech.
+PREBUFFER_FRAMES = 3
 
 
 @dataclass
@@ -84,6 +91,9 @@ class PhoneCallBridge:
         self._tasks: set[asyncio.Task] = set()
         self.underruns = 0
         self.frames_sent = 0
+        self.silence_filled = 0
+        self._prebuffering = False
+        self._last_inbound = clock()
 
     # -- lifecycle -----------------------------------------------------------------
     def start(self) -> None:
@@ -117,6 +127,7 @@ class PhoneCallBridge:
         kind = data.get("type") if isinstance(data, dict) else None
         if kind == "audio_start":
             self._playing, self._ending = data.get("response_id"), None
+            self._prebuffering = True
         elif kind == "audio_end":
             tail = self._down.flush()
             self._down.reset()
@@ -157,14 +168,20 @@ class PhoneCallBridge:
             self._inbound.put_nowait(message)
         except asyncio.QueueFull:
             # The loop is behind; dropping 20 ms of caller audio is better than blocking the socket.
-            if "bytes" not in message:
-                await self._inbound.put(message)
+            if "bytes" in message:
+                return
+            try:
+                self._inbound.get_nowait()  # make room for a control message by dropping old audio
+            except asyncio.QueueEmpty:
+                pass
+            self._inbound.put_nowait(message)
 
     async def _read_loop(self) -> None:
         try:
             while True:
                 frame = await audiosocket.read_frame(self._reader)
                 if frame.kind is Kind.AUDIO:
+                    self._last_inbound = self._clock()
                     pcm16k = self._up.process(frame.payload)
                     if self._capture is not None:
                         pcm16k = bytes(len(pcm16k))  # keypad entry: the model hears silence
@@ -195,7 +212,10 @@ class PhoneCallBridge:
             next_tick += interval
             frame = b""
             async with self._out_lock:
-                if len(self._out) >= FRAME_BYTES:
+                if self._prebuffering and len(self._out) < PREBUFFER_FRAMES * FRAME_BYTES and not self._ending:
+                    pass  # still filling the jitter buffer for this reply
+                elif len(self._out) >= FRAME_BYTES:
+                    self._prebuffering = False
                     frame = bytes(self._out[:FRAME_BYTES])
                     del self._out[:FRAME_BYTES]
                 elif self._out and self._ending:
@@ -211,6 +231,10 @@ class PhoneCallBridge:
                     return
             elif self._ending and not self._out:
                 await self._playback_done()
+            if self._clock() - self._last_inbound > 3 * interval:
+                # No caller audio for 60 ms: keep the model's input stream continuous.
+                self.silence_filled += 1
+                await self._push({"bytes": bytes(GEMINI_INPUT_RATE * 2 * FRAME_MS // 1000)})
             delay = next_tick - self._clock()
             if delay > 0:
                 await asyncio.sleep(delay)

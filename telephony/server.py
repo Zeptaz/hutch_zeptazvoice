@@ -20,6 +20,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
@@ -148,7 +149,10 @@ app = FastAPI(title="Zeptaz Voice telephony worker", lifespan=lifespan)
 
 
 def _require_pbx(request: Request) -> None:
-    client = ipaddress.ip_address(request.client.host if request.client else "0.0.0.0")
+    try:
+        client = ipaddress.ip_address(request.client.host if request.client else "")
+    except ValueError:
+        raise HTTPException(status_code=403, detail="control API is restricted to the PBX") from None
     if not any(client in network for network in request.app.state.allowed):
         raise HTTPException(status_code=403, detail="control API is restricted to the PBX")
 
@@ -168,6 +172,25 @@ async def register_call(call_id: str, body: Registration, request: Request):
         raise HTTPException(status_code=422, detail="call id must be a UUID") from None
     request.app.state.worker.registry.register(call_id, body.caller_number, body.dialed_number)
     return {"registered": call_id}
+
+
+@app.post("/calls", response_class=PlainTextResponse)
+async def start_call(request: Request):
+    """For Asterisk's CURL(): form body ``caller_number=..&dialed_number=..`` -> plain-text call UUID.
+
+    Returns an empty body for a withheld or malformed caller number; the dialplan
+    then routes the caller straight to an agent.
+    """
+    _require_pbx(request)
+    form = parse_qs((await request.body())[:1024].decode("ascii", "replace"))
+    try:
+        body = Registration(caller_number=(form.get("caller_number") or [""])[0].strip(),
+                            dialed_number=(form.get("dialed_number") or [""])[0].strip())
+    except ValueError:
+        return ""
+    call_id = str(uuid.uuid4())
+    request.app.state.worker.registry.register(call_id, body.caller_number, body.dialed_number)
+    return call_id
 
 
 @app.get("/calls/{call_id}/disposition", response_class=PlainTextResponse)

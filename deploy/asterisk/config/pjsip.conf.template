@@ -1,0 +1,79 @@
+; PJSIP configuration (rendered at container start: ${VAR} values come from the environment).
+;
+; Codecs: the PSTN in Sri Lanka uses G.711 A-law; mu-law is allowed for softphones.
+; DTMF: RFC 4733 (telephone-event) so keypad digits survive codecs and reach AudioSocket.
+
+[global]
+type=global
+user_agent=HUTCH-Retail-Hotline
+
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0:5060
+; Behind NAT, set the public addresses the SBC/phones should use:
+; external_media_address=${EXTERNAL_ADDRESS}
+; external_signaling_address=${EXTERNAL_ADDRESS}
+
+; ---- HUTCH SBC trunk (identified by source IP; no registration) -------------------
+[hutch-sbc]
+type=endpoint
+context=from-trunk
+disallow=all
+allow=alaw,ulaw
+aors=hutch-sbc
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+dtmf_mode=rfc4733
+send_pai=yes
+
+[hutch-sbc]
+type=aor
+contact=sip:${SBC_HOST}:5060
+qualify_frequency=30
+
+[hutch-sbc]
+type=identify
+endpoint=hutch-sbc
+match=${SBC_HOST}
+
+; ---- Demo softphones: 6001 = test caller, 6002 = human agent ----------------------
+[softphone](!)
+type=endpoint
+context=from-internal
+disallow=all
+allow=ulaw,alaw
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+dtmf_mode=rfc4733
+
+[auth-softphone](!)
+type=auth
+auth_type=userpass
+
+[aor-softphone](!)
+type=aor
+max_contacts=2
+remove_existing=yes
+
+[6001](softphone)
+auth=6001
+aors=6001
+callerid="Test retailer" <+94785550039>
+[6001](auth-softphone)
+username=6001
+password=${SIP_6001_PASSWORD}
+[6001](aor-softphone)
+
+[6002](softphone)
+auth=6002
+aors=6002
+callerid="Retail agent" <6002>
+[6002](auth-softphone)
+username=6002
+password=${SIP_6002_PASSWORD}
+[6002](aor-softphone)
