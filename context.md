@@ -1,5 +1,13 @@
 # HUTCH Voice integration context
 
+## Phone path for the retail hotline pilot — 2026-11-03, branch `pilot/retail-voice`
+
+- [x] `telephony/`: Asterisk AudioSocket worker (control API `POST /calls`, disposition, `/metrics`), `PhoneCallBridge` (8↔16/24 kHz FIR resampling, 20 ms paced playout with 60 ms jitter buffer, silence gap filling, 60 ms uplink chunks, keypad capture with model input silenced, transfer/hangup dispositions).
+- [x] `run_call()` shared by browser and phone; client VAD separated from protocol version; external Resolve replies spoken from a queue; phone-specific system rules; usage metering; provider circuit breaker; log redaction; `VOICE_LIVE_BACKEND=fake` for tests.
+- [x] `deploy/asterisk`: Asterisk 20.15 LTS (DTMF over the AudioSocket *channel*; 20.11 does not forward DTMF), PJSIP softphones + SBC template, dialplan with agent fallback.
+- [x] Load tests (`loadtest/`): see Resolve context PILOT-RETAIL. Voice 112 tests pass.
+- Canonical cross-repo status: Resolve `context.md` (PILOT-RETAIL). Open: real Gemini on phone audio, real SBC/softphone call, concurrent-session quota.
+
 ## Sinhala recognition and late-tool stall repair — 2026-10-04, branch `integration/voice-crm` (Tevin, integrator)
 
 Found in a real Sinhala browser call on the integrated stack: short Sinhala turns were transcribed as Japanese or Spanish, and replies stalled ("buffering") or never played. Three changes, all in this repository:
